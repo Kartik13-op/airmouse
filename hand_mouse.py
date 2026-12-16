@@ -13,7 +13,7 @@ CAMERA_WIDTH = 640
 CAMERA_HEIGHT = CAMERA_WIDTH * 9 // 16  # 16:9 aspect ratio
 
 # Filter cursor and scroll motion to reduce camera/landmark jitter.
-CURSOR_FILTER = 0.30
+CURSOR_FILTER = 0.18
 SCROLL_FILTER = 0.22
 SCROLL_DEADZONE = 0.006
 SCROLL_SCALE = 4200
@@ -23,12 +23,15 @@ PINCH_START = 0.82
 PINCH_RELEASE = 1.02
 GESTURE_CONFIRM_FRAMES = 2
 FIST_CONFIRM_SECONDS = 0.65
-CURSOR_SENSITIVITY = 2.4
-MAX_CURSOR_ACCELERATION = 4.0
-WRIST_FILTER = 0.30
+CURSOR_SENSITIVITY = 4.0
+MAX_CURSOR_ACCELERATION = 6.0
+WRIST_FILTER = 0.18
 WRIST_DEADZONE = 0.0015
 HOLD_SECONDS = 0.0
-MAX_CURSOR_STEP = 70
+SNAP_RADIUS = 28
+SNAP_REFRESH_SECONDS = 0.5
+SNAP_OFFSET_X = 0  # Adjust if Windows UI Automation bounds are offset on this display.
+SNAP_OFFSET_Y = 0
 
 
 def distance(a, b):
@@ -57,7 +60,51 @@ def is_fist(points):
     )
 
 
+def snap_to_control_center(x, y, now, cache):
+    """Snap only while the wrist-derived point is inside an accessible control."""
+    if now - cache["updated"] >= SNAP_REFRESH_SECONDS:
+        cache["updated"] = now
+        cache["bounds"] = []
+        try:
+            from pywinauto import Desktop
+
+            for window in Desktop(backend="uia").windows(visible_only=True):
+                for control in window.descendants(control_type=[
+                    "Button", "Hyperlink", "TabItem", "MenuItem", "CheckBox",
+                    "RadioButton", "SplitButton", "ListItem", "DataItem", "TreeItem",
+                ]):
+                    try:
+                        if not control.is_visible() or not control.is_enabled():
+                            continue
+                        rect = control.rectangle()
+                        # Only snap on direct interior hits in compact controls.
+                        if 4 < rect.width() <= 180 and 4 < rect.height() <= 70:
+                            cache["bounds"].append((rect.left + SNAP_OFFSET_X, rect.top + SNAP_OFFSET_Y,
+                                                    rect.right + SNAP_OFFSET_X, rect.bottom + SNAP_OFFSET_Y))
+                    except Exception:
+                        continue
+        except Exception as exc:
+            if not cache["warned"]:
+                print("Button snapping unavailable:", exc)
+                cache["warned"] = True
+    candidates = []
+    for left, top, right, bottom in cache["bounds"]:
+        inset = min(8, max(2, (right - left) // 6), max(2, (bottom - top) // 6))
+        if left + inset <= x <= right - inset and top + inset <= y <= bottom - inset:
+            area = (right - left) * (bottom - top)
+            center = ((left + right) // 2, (top + bottom) // 2)
+            candidates.append((area, center))
+    # Prefer the most specific nested clickable target when controls overlap.
+    return min(candidates, key=lambda item: item[0])[1] if candidates else None
+
+
 def main():
+    # Keep UI Automation rectangles aligned with PyAutoGUI's physical screen pixels.
+    try:
+        import ctypes
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
     pyautogui.FAILSAFE = True
     pyautogui.PAUSE = 0
     screen_width, screen_height = pyautogui.size()
@@ -84,6 +131,7 @@ def main():
     scroll_velocity = 0.0
     fist_since = None
     dictation_active = False
+    button_cache = {"updated": 0.0, "bounds": [], "warned": False}
     scroll_cursor = None
 
     print("Hand mouse running (no preview). Ctrl+C to stop.")
@@ -172,12 +220,16 @@ def main():
                         dy = 0.0
                     speed = math.hypot(dx, dy)
                     gain = min(MAX_CURSOR_ACCELERATION, 1.0 + speed * 45.0)
-                    move_x = max(-MAX_CURSOR_STEP, min(MAX_CURSOR_STEP, dx * screen_width * CURSOR_SENSITIVITY * gain))
-                    move_y = max(-MAX_CURSOR_STEP, min(MAX_CURSOR_STEP, dy * screen_height * CURSOR_SENSITIVITY * gain))
-                    cursor_x = min(max(cursor_x + move_x, 1), screen_width - 2)
-                    cursor_y = min(max(cursor_y + move_y, 1), screen_height - 2)
+                    cursor_x = min(max(cursor_x + dx * screen_width * CURSOR_SENSITIVITY * gain, 1), screen_width - 2)
+                    cursor_y = min(max(cursor_y + dy * screen_height * CURSOR_SENSITIVITY * gain, 1), screen_height - 2)
                     previous_wrist = filtered_wrist
-                pyautogui.moveTo(int(cursor_x), int(cursor_y))
+                # `cursor_x/y` remain the expected wrist position. The displayed
+                # pointer is a second layer that may snap to a control center.
+                snap_center = snap_to_control_center(int(cursor_x), int(cursor_y), now, button_cache)
+                if snap_center:
+                    pyautogui.moveTo(*snap_center)
+                else:
+                    pyautogui.moveTo(int(cursor_x), int(cursor_y))
 
                 # A held fist toggles Windows voice typing once; release before it can toggle again.
                 fist = is_fist(points)

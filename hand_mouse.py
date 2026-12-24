@@ -13,7 +13,7 @@ CAMERA_WIDTH = 640
 CAMERA_HEIGHT = CAMERA_WIDTH * 9 // 16  # 16:9 aspect ratio
 
 # Filter cursor and scroll motion to reduce camera/landmark jitter.
-CURSOR_FILTER = 0.18
+CURSOR_FILTER = 0.30
 SCROLL_FILTER = 0.22
 SCROLL_DEADZONE = 0.006
 SCROLL_SCALE = 4200
@@ -28,27 +28,14 @@ MAX_CURSOR_ACCELERATION = 6.0
 WRIST_FILTER = 0.18
 WRIST_DEADZONE = 0.0015
 HOLD_SECONDS = 0.0
-SNAP_RADIUS = 28
-SNAP_REFRESH_SECONDS = 0.5
+SNAP_RADIUS = 10
+SNAP_REFRESH_SECONDS = 0.01
 SNAP_OFFSET_X = 0  # Adjust if Windows UI Automation bounds are offset on this display.
 SNAP_OFFSET_Y = 0
 
 
 def distance(a, b):
     return math.hypot(a.x - b.x, a.y - b.y)
-
-
-def crop_for_screen(frame, screen_ratio):
-    """Center-crop the camera image to the monitor's aspect ratio."""
-    height, width = frame.shape[:2]
-    camera_ratio = width / height
-    if camera_ratio > screen_ratio:
-        crop_width = int(height * screen_ratio)
-        left = (width - crop_width) // 2
-        return frame[:, left:left + crop_width]
-    crop_height = int(width / screen_ratio)
-    top = (height - crop_height) // 2
-    return frame[top:top + crop_height, :]
 
 
 def is_fist(points):
@@ -105,10 +92,9 @@ def main():
         ctypes.windll.user32.SetProcessDPIAware()
     except Exception:
         pass
-    pyautogui.FAILSAFE = True
+    pyautogui.FAILSAFE = False
     pyautogui.PAUSE = 0
     screen_width, screen_height = pyautogui.size()
-    screen_ratio = screen_width / screen_height
 
     camera = cv2.VideoCapture(CAMERA_INDEX, cv2.CAP_DSHOW)
     camera.set(cv2.CAP_PROP_FRAME_WIDTH, CAMERA_WIDTH)
@@ -146,7 +132,7 @@ def main():
             # and block the left hand from being reported.
             max_num_hands=2,
             model_complexity=0,
-            min_detection_confidence=0.7,
+            min_detection_confidence=0.9,
             min_tracking_confidence=0.65,
         ) as hands:
             while True:
@@ -156,7 +142,6 @@ def main():
                     continue
 
                 frame = cv2.flip(frame, 1)
-                frame = crop_for_screen(frame, screen_ratio)
                 rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                 rgb.flags.writeable = False
                 result = hands.process(rgb)

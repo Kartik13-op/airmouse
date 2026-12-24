@@ -3,6 +3,8 @@
 A native Windows desktop app that controls the mouse, keyboard shortcuts and
 macros with hand gestures seen through your webcam.
 
+![AirMouse desktop app](docs/airmouse-screenshot.png)
+
 ## Run
 
 - Double-click `start_hand_mouse.bat` (creates/uses the project `.venv` and

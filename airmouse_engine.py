@@ -9,6 +9,7 @@ responsive.
 from __future__ import annotations
 
 import copy
+import ctypes
 import json
 import math
 import os
@@ -842,6 +843,278 @@ def snap_to_control_center(x: int, y: int, now: float, cache: dict):
 
 
 # ---------------------------------------------------------------------------
+# Cursor filtering + high-rate output
+# ---------------------------------------------------------------------------
+#
+# Camera/MediaPipe runs at a low, irregular rate (often 15-25 fps), so moving
+# the OS pointer once per detected frame looks steppy.  The pipeline is split:
+#
+#   1. Wrist landmarks are cleaned with a time-aware One Euro filter.  It
+#      smooths heavily while the hand is still (removing landmark jitter) but
+#      lowers its time constant as soon as the hand moves fast, so it does not
+#      add the constant lag or curved paths of a plain EMA/lerp.
+#   2. A dedicated output thread runs at ~144 Hz and moves the real pointer
+#      toward the latest cursor target with a critically damped spring plus
+#      target-velocity feed-forward.  The pointer therefore moves smoothly
+#      between camera updates without overshooting, and steady hand motion is
+#      tracked without the usual one-frame interpolation delay.
+
+CURSOR_OUTPUT_HZ = 144.0
+CURSOR_SPRING_OMEGA = 52.0  # rad/s, ~19 ms response time
+CURSOR_MAX_WRIST_SPEED = 2.5  # normalized wrist units / s, outlier clamp
+
+
+def cursor_filter_params(smoothing: float) -> tuple[float, float]:
+    """Map the 0-95% smoothing slider to One Euro (min_cutoff, beta)."""
+    s = clamp(smoothing / 100.0, 0.0, 0.95)
+    # High cutoff at 0% (nearly raw).  At the default 82% the resting cutoff
+    # is ~0.5 Hz (strong jitter removal); above the small noise floor beta
+    # opens the filter up quickly so moving the hand adds almost no lag.
+    min_cutoff = 12.0 * (0.02 ** s)
+    beta = 2.0 + 180.0 * s
+    return min_cutoff, beta
+
+
+def cursor_filter_floor(smoothing: float) -> float:
+    """Velocity (normalized units/s) treated as residual landmark noise."""
+    s = clamp(smoothing / 100.0, 0.0, 0.95)
+    return 0.006 + 0.017 * s
+
+
+class _OneEuroFilter2D:
+    """Adaptive low-pass filter for a normalized 2D point.
+
+    The cutoff is driven by a noise-resistant velocity estimate over a short
+    window instead of a raw frame-to-frame derivative.  That keeps landmark
+    noise from falsely opening the filter while still reacting quickly to
+    real hand motion, and a single shared cutoff preserves straight paths.
+    """
+
+    max_cutoff = 24.0
+    velocity_window = 0.32
+
+    def __init__(self) -> None:
+        self.min_cutoff = 1.0
+        self.beta = 100.0
+        self.speed_floor = 0.02
+        self.reset()
+
+    def reset(self) -> None:
+        self._initialized = False
+        self._filtered = (0.0, 0.0)
+        self._samples: list[tuple[float, float, float]] = []
+        self._last_time = None
+
+    def anchor(self, x: float, y: float, now: float) -> None:
+        self._initialized = True
+        self._filtered = (x, y)
+        self._samples = [(now, x, y)]
+        self._last_time = now
+
+    def _velocity(self, now: float) -> tuple[float, float]:
+        samples = self._samples
+        while len(samples) > 2 and now - samples[0][0] > self.velocity_window:
+            samples.pop(0)
+        n = len(samples)
+        if n < 3:
+            return 0.0, 0.0
+        # Compare the mean of the older half with the mean of the newer half:
+        # averaging cancels most landmark noise while staying responsive.
+        half = n // 2
+        older = samples[:half]
+        newer = samples[-half:]
+        t_old = sum(s[0] for s in older) / half
+        t_new = sum(s[0] for s in newer) / half
+        dt = t_new - t_old
+        if dt <= 1e-6:
+            return 0.0, 0.0
+        x_old = sum(s[1] for s in older) / half
+        y_old = sum(s[2] for s in older) / half
+        x_new = sum(s[1] for s in newer) / half
+        y_new = sum(s[2] for s in newer) / half
+        return (x_new - x_old) / dt, (y_new - y_old) / dt
+
+    def update(self, x: float, y: float, now: float) -> tuple[float, float]:
+        if not self._initialized or self._last_time is None:
+            self.anchor(x, y, now)
+            return self._filtered
+        dt = clamp(now - self._last_time, 0.001, 0.25)
+        self._last_time = now
+        self._samples.append((now, x, y))
+        vx, vy = self._velocity(now)
+        activity = max(0.0, math.hypot(vx, vy) - self.speed_floor)
+        cutoff = min(self.max_cutoff, self.min_cutoff + self.beta * activity)
+        tau = 1.0 / (2.0 * math.pi * max(cutoff, 1e-3))
+        alpha = 1.0 / (1.0 + tau / dt)
+        fx = self._filtered[0] + (x - self._filtered[0]) * alpha
+        fy = self._filtered[1] + (y - self._filtered[1]) * alpha
+        self._filtered = (fx, fy)
+        return self._filtered
+
+
+def _make_cursor_mover():
+    """Return a fast function that places the OS pointer at integer pixels."""
+    if os.name == "nt":
+        try:
+            set_cursor_pos = ctypes.windll.user32.SetCursorPos
+
+            def move_windows(x: int, y: int) -> None:
+                try:
+                    set_cursor_pos(int(x), int(y))
+                except Exception:
+                    pass
+
+            return move_windows
+        except Exception:
+            pass
+
+    def move_fallback(x: int, y: int) -> None:
+        try:
+            pyautogui.moveTo(int(x), int(y))
+        except Exception:
+            pass
+
+    return move_fallback
+
+
+class _CursorMotion:
+    """High-rate, critically damped cursor output with velocity feed-forward."""
+
+    def __init__(self, move_fn) -> None:
+        self._move = move_fn
+        self._cond = threading.Condition()
+        self._pos = [0.0, 0.0]
+        self._vel = [0.0, 0.0]
+        self._target = [0.0, 0.0]
+        self._target_vel = [0.0, 0.0]
+        self._active = False
+        self._generation = 0
+        self._stop = False
+        self._last_sent: tuple[int, int] | None = None
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        with self._cond:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop = False
+            self._thread = threading.Thread(
+                target=self._loop, name="AirMouseCursor", daemon=True
+            )
+            self._thread.start()
+
+    def shutdown(self, timeout: float = 1.0) -> None:
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+    def reset(self, x: float, y: float) -> None:
+        """Jump internal state to (x, y) without sending a pointer move."""
+        with self._cond:
+            self._pos = [float(x), float(y)]
+            self._target = [float(x), float(y)]
+            self._vel = [0.0, 0.0]
+            self._target_vel = [0.0, 0.0]
+            self._active = False
+            self._generation += 1
+            self._last_sent = None
+            self._cond.notify_all()
+
+    def set_target(self, x: float, y: float, vx: float = 0.0, vy: float = 0.0) -> None:
+        with self._cond:
+            self._target = [float(x), float(y)]
+            self._target_vel = [float(vx), float(vy)]
+            self._active = True
+            self._generation += 1
+            self._cond.notify_all()
+
+    def freeze(self) -> tuple[float, float]:
+        """Stop moving immediately at the currently displayed position."""
+        with self._cond:
+            x, y = self._pos
+            self._target = [x, y]
+            self._vel = [0.0, 0.0]
+            self._target_vel = [0.0, 0.0]
+            self._active = False
+            self._generation += 1
+            self._cond.notify_all()
+            return x, y
+
+    def _loop(self) -> None:
+        period = 1.0 / CURSOR_OUTPUT_HZ
+        omega = CURSOR_SPRING_OMEGA
+        last = None
+        while True:
+            with self._cond:
+                while not self._stop and not self._active:
+                    self._cond.wait()
+                if self._stop:
+                    return
+                if last is None:
+                    last = time.perf_counter()
+                tx, ty = self._target
+                tvx, tvy = self._target_vel
+                generation = self._generation
+                px, py = self._pos
+                vx, vy = self._vel
+            now = time.perf_counter()
+            dt = now - last
+            if dt <= 0.0:
+                dt = period
+            dt = min(dt, 0.03)
+            last = now
+            # Sub-step the spring so it stays stable and accurate even if the
+            # thread is briefly delayed by the OS scheduler.
+            steps = max(1, int(math.ceil(dt / 0.004)))
+            h = dt / steps
+            w2 = omega * omega
+            w2d = 2.0 * omega
+            for _ in range(steps):
+                ax = w2 * (tx - px) + w2d * (tvx - vx)
+                ay = w2 * (ty - py) + w2d * (tvy - vy)
+                vx += ax * h
+                vy += ay * h
+                px += vx * h
+                py += vy * h
+            rest = (
+                abs(tx - px) < 0.35
+                and abs(ty - py) < 0.35
+                and abs(tvx) < 0.5
+                and abs(tvy) < 0.5
+                and abs(vx) < 4.0
+                and abs(vy) < 4.0
+            )
+            if rest:
+                px, py = tx, ty
+                vx = vy = 0.0
+            ix, iy = int(round(px)), int(round(py))
+            if (ix, iy) != self._last_sent:
+                self._last_sent = (ix, iy)
+                self._move(ix, iy)
+            with self._cond:
+                if self._generation != generation:
+                    # New target arrived mid-integration: keep the current
+                    # interpolated state and chase the new target right away.
+                    self._pos = [px, py]
+                    self._vel = [vx, vy]
+                    continue
+                self._pos = [px, py]
+                self._vel = [vx, vy]
+                if rest:
+                    self._active = False
+                    last = None
+                    continue
+            # Use sleep() rather than Condition.wait(timeout): on Windows the
+            # latter is limited by the coarse default timer resolution.
+            remaining = period - (time.perf_counter() - now)
+            if remaining > 0.0:
+                time.sleep(remaining)
+
+
+# ---------------------------------------------------------------------------
 # MediaPipe hand tracking backend
 # ---------------------------------------------------------------------------
 #
@@ -1059,8 +1332,18 @@ class AirMouseEngine:
         # Worker-thread-only state (reset on every activation).
         self._tracker = GestureTracker()
         self._cursor_ready = False
+        self._wrist_filter = _OneEuroFilter2D()
+        self._raw_wrist = None
+        self._outlier_count = 0
         self._filtered_wrist = None
-        self._previous_wrist = None
+        self._last_cursor_time = None
+        self._cursor_awake = False
+        self._asleep_ref = None
+        self._motion_window: list[tuple[float, float, float]] = []
+        self._cursor_paused = False
+        self._cursor_gain = 1.0
+        self._cursor_vx = 0.0
+        self._cursor_vy = 0.0
         self._cursor_x = 0.0
         self._cursor_y = 0.0
         self._screen_w = 1920
@@ -1074,12 +1357,14 @@ class AirMouseEngine:
         self._started_at = None
         self._dictation_active = False
         self._button_cache = _new_snap_cache()
+        self._motion = _CursorMotion(_make_cursor_mover())
 
     # -- public API ---------------------------------------------------------
 
     def start(self) -> None:
         if not self._started:
             self._started = True
+            self._motion.start()
             self._thread.start()
 
     def shutdown(self, timeout: float = 2.5) -> None:
@@ -1087,6 +1372,7 @@ class AirMouseEngine:
         self._wake.set()
         if self._started and self._thread.is_alive():
             self._thread.join(timeout=timeout)
+        self._motion.shutdown()
 
     def request_start(self) -> None:
         with self._lock:
@@ -1197,12 +1483,26 @@ class AirMouseEngine:
         self._scroll_y = None
         self._scroll_velocity = 0.0
 
+    def _reset_cursor_state(self) -> None:
+        self._cursor_ready = False
+        self._wrist_filter.reset()
+        self._raw_wrist = None
+        self._outlier_count = 0
+        self._filtered_wrist = None
+        self._last_cursor_time = None
+        self._cursor_awake = False
+        self._asleep_ref = None
+        self._motion_window = []
+        self._cursor_paused = False
+        self._cursor_gain = 1.0
+        self._cursor_vx = 0.0
+        self._cursor_vy = 0.0
+        self._motion.freeze()
+
     def _activate_tracking(self) -> None:
         self._tracker.reset()
         self._release_holds()
-        self._cursor_ready = False
-        self._filtered_wrist = None
-        self._previous_wrist = None
+        self._reset_cursor_state()
         self._actions_count = 0
         self._started_at = time.time()
         self._dictation_active = False
@@ -1220,9 +1520,7 @@ class AirMouseEngine:
     def _deactivate_tracking(self) -> None:
         self._tracker.reset()
         self._release_holds()
-        self._cursor_ready = False
-        self._filtered_wrist = None
-        self._previous_wrist = None
+        self._reset_cursor_state()
         if self._dictation_active:
             try:
                 pyautogui.hotkey("win", "h")
@@ -1341,50 +1639,160 @@ class AirMouseEngine:
         for kind, gesture in self._tracker.cancel():
             self._handle_event(kind, gesture, cfg)
         self._release_holds()
-        self._cursor_ready = False
-        self._filtered_wrist = None
-        self._previous_wrist = None
+        self._reset_cursor_state()
         self._publish(gesture=None, gesture_state=None, gesture_progress=0.0)
+
+    def _anchor_wrist(self, wrist, now: float) -> None:
+        """Reset wrist filtering at the current hand position without moving."""
+        self._raw_wrist = wrist
+        self._outlier_count = 0
+        self._wrist_filter.anchor(wrist[0], wrist[1], now)
+        self._filtered_wrist = wrist
+        self._last_cursor_time = now
+        self._cursor_awake = False
+        self._asleep_ref = wrist
+        self._motion_window = []
+        self._cursor_gain = 1.0
+        self._cursor_vx = 0.0
+        self._cursor_vy = 0.0
 
     def _update_cursor(self, points, now: float, cfg: dict):
         sens = cfg["sensitivity"]
         tracking = cfg["tracking"]
+        wrist = (points[0].x, points[0].y)
+
         if self._scrolling:
             # Keep the cursor frozen while a scroll gesture is active.
             if self._scroll_cursor is None:
-                self._scroll_cursor = (self._cursor_x, self._cursor_y)
-            self._cursor_x, self._cursor_y = self._scroll_cursor
+                if self._cursor_ready:
+                    self._scroll_cursor = self._motion.freeze()
+                else:
+                    self._scroll_cursor = (self._cursor_x, self._cursor_y)
+                self._cursor_x, self._cursor_y = self._scroll_cursor
+            else:
+                self._cursor_x, self._cursor_y = self._scroll_cursor
+            self._cursor_paused = True
             return None
         self._scroll_cursor = None
 
-        wrist = (points[0].x, points[0].y)
         if not self._cursor_ready:
             try:
                 self._cursor_x, self._cursor_y = pyautogui.position()
             except Exception:
                 self._cursor_x, self._cursor_y = self._screen_w / 2, self._screen_h / 2
+            self._cursor_x = float(self._cursor_x)
+            self._cursor_y = float(self._cursor_y)
             self._cursor_ready = True
-            self._filtered_wrist = wrist
-            self._previous_wrist = wrist
+            self._cursor_paused = False
+            self._anchor_wrist(wrist, now)
+            self._motion.reset(self._cursor_x, self._cursor_y)
             return (int(self._cursor_x), int(self._cursor_y))
 
-        wrist_filter = max(0.05, 1.0 - sens["smoothing"] / 100.0)
-        self._filtered_wrist = (
-            self._filtered_wrist[0] + (wrist[0] - self._filtered_wrist[0]) * wrist_filter,
-            self._filtered_wrist[1] + (wrist[1] - self._filtered_wrist[1]) * wrist_filter,
-        )
-        dx = self._filtered_wrist[0] - self._previous_wrist[0]
-        dy = self._filtered_wrist[1] - self._previous_wrist[1]
+        if self._cursor_paused or self._raw_wrist is None or self._filtered_wrist is None:
+            # Re-anchor after a scroll freeze without injecting the hand
+            # movement that happened while the pointer was held still.
+            self._cursor_paused = False
+            self._anchor_wrist(wrist, now)
+            self._motion.reset(self._cursor_x, self._cursor_y)
+            return (int(round(self._cursor_x)), int(round(self._cursor_y)))
+
+        last_time = self._last_cursor_time if self._last_cursor_time is not None else now - (1.0 / 30.0)
+        dt = clamp(now - last_time, 0.001, 0.25)
+        self._last_cursor_time = now
+
+        min_cutoff, beta = cursor_filter_params(sens["smoothing"])
+        self._wrist_filter.min_cutoff = min_cutoff
+        self._wrist_filter.beta = beta
+        self._wrist_filter.speed_floor = cursor_filter_floor(sens["smoothing"])
+
+        # Clamp implausible single-frame landmark jumps (mis-detections) to a
+        # physically reachable speed instead of teleporting the pointer.
+        raw_x, raw_y = wrist
+        step_x = raw_x - self._raw_wrist[0]
+        step_y = raw_y - self._raw_wrist[1]
+        step_dist = math.hypot(step_x, step_y)
+        max_step = CURSOR_MAX_WRIST_SPEED * dt
+        if step_dist > max_step and step_dist > 0.0:
+            if self._outlier_count < 2:
+                # Ignore a short mis-detection burst (1-2 frames) completely,
+                # so the next normal frame sees no step at all.  Only a jump
+                # that persists beyond that is treated as real movement and
+                # then limited to a physically reachable speed.
+                self._outlier_count += 1
+                self._last_cursor_time = last_time
+                return (int(round(self._cursor_x)), int(round(self._cursor_y)))
+            ratio = max_step / step_dist
+            raw_x = self._raw_wrist[0] + step_x * ratio
+            raw_y = self._raw_wrist[1] + step_y * ratio
+        else:
+            self._outlier_count = 0
+        self._raw_wrist = (raw_x, raw_y)
+        fx, fy = self._wrist_filter.update(raw_x, raw_y, now)
+
         deadzone = sens["deadzone"]
-        if abs(dx) < deadzone:
-            dx = 0.0
-        if abs(dy) < deadzone:
-            dy = 0.0
-        speed = math.hypot(dx, dy)
-        gain = min(6.0, 1.0 + speed * tracking["cursor_acceleration"])
-        self._cursor_x = clamp(self._cursor_x + dx * self._screen_w * sens["cursor_speed"] * gain, 1.0, self._screen_w - 2.0)
-        self._cursor_y = clamp(self._cursor_y + dy * self._screen_h * sens["cursor_speed"] * gain, 1.0, self._screen_h - 2.0)
-        self._previous_wrist = self._filtered_wrist
+        self._motion_window.append((now, fx, fy))
+        while len(self._motion_window) > 2 and now - self._motion_window[0][0] > 0.22:
+            self._motion_window.pop(0)
+        oldest = self._motion_window[0]
+        span = now - oldest[0]
+        net = math.hypot(fx - oldest[1], fy - oldest[2])
+        path_len = 0.0
+        for i in range(1, len(self._motion_window)):
+            _, ax, ay = self._motion_window[i - 1]
+            _, bx, by = self._motion_window[i]
+            path_len += math.hypot(bx - ax, by - ay)
+
+        dx = 0.0
+        dy = 0.0
+        if not self._cursor_awake:
+            # Stationary noise gate: ignore drift inside the deadzone, and
+            # wake only after a clear excursion so resting jitter stays frozen.
+            ref_x, ref_y = self._asleep_ref
+            off_x = fx - ref_x
+            off_y = fy - ref_y
+            dist = math.hypot(off_x, off_y)
+            wake_dist = max(deadzone * 2.0, 1e-5) if deadzone > 0.0 else 0.0
+            if dist > wake_dist:
+                dx, dy = off_x, off_y
+                self._cursor_awake = True
+        else:
+            dx = fx - self._filtered_wrist[0]
+            dy = fy - self._filtered_wrist[1]
+            if span >= 0.18 and (
+                net < deadzone * 0.45
+                or (net < deadzone * 0.80 and path_len > net * 2.5)
+            ):
+                # Hand has settled: go back to sleep at the current point.
+                self._cursor_awake = False
+                self._asleep_ref = (fx, fy)
+                self._motion_window = [(now, fx, fy)]
+                dx = 0.0
+                dy = 0.0
+        self._filtered_wrist = (fx, fy)
+
+        speed = math.hypot(dx, dy) / dt
+        accel = tracking["cursor_acceleration"]
+        target_gain = min(6.0, 1.0 + (speed / 30.0) * accel)
+        gain_alpha = 1.0 - math.exp(-dt / 0.07)
+        self._cursor_gain += (target_gain - self._cursor_gain) * gain_alpha
+        gain = self._cursor_gain
+
+        old_x, old_y = self._cursor_x, self._cursor_y
+        self._cursor_x = clamp(
+            old_x + dx * self._screen_w * sens["cursor_speed"] * gain,
+            1.0,
+            self._screen_w - 2.0,
+        )
+        self._cursor_y = clamp(
+            old_y + dy * self._screen_h * sens["cursor_speed"] * gain,
+            1.0,
+            self._screen_h - 2.0,
+        )
+        actual_dx = self._cursor_x - old_x
+        actual_dy = self._cursor_y - old_y
+        vel_alpha = 1.0 - math.exp(-dt / 0.045)
+        self._cursor_vx += (actual_dx / dt - self._cursor_vx) * vel_alpha
+        self._cursor_vy += (actual_dy / dt - self._cursor_vy) * vel_alpha
 
         if tracking["snap_to_buttons"]:
             try:
@@ -1392,8 +1800,10 @@ class AirMouseEngine:
             except Exception:
                 center = None
             if center:
+                self._motion.set_target(float(center[0]), float(center[1]), 0.0, 0.0)
                 return center
-        return (int(self._cursor_x), int(self._cursor_y))
+        self._motion.set_target(self._cursor_x, self._cursor_y, self._cursor_vx, self._cursor_vy)
+        return (int(round(self._cursor_x)), int(round(self._cursor_y)))
 
     def _update_scroll(self, points, now: float, cfg: dict) -> None:
         if not self._scrolling:
@@ -1640,18 +2050,11 @@ class AirMouseEngine:
                         for kind, gesture_id in events:
                             self._handle_event(kind, gesture_id, cfg)
 
-                        target = self._update_cursor(control_points, now, cfg)
-                        if target is not None and not self._scrolling:
-                            try:
-                                pyautogui.moveTo(target[0], target[1])
-                            except Exception:
-                                pass
+                        self._update_cursor(control_points, now, cfg)
                         self._update_scroll(control_points, now, cfg)
                 else:
                     self._tracker.reset()
-                    self._cursor_ready = False
-                    self._filtered_wrist = None
-                    self._previous_wrist = None
+                    self._reset_cursor_state()
 
                 # ---- build preview frame (fit inside the 16:9 preview box) ----
                 scale = min(preview_w / frame_w, preview_h / frame_h)

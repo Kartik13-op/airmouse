@@ -23,7 +23,7 @@ if not exist "%VENV_PY%" (
     )
 )
 
-"%VENV_PY%" -c "import mediapipe, cv2, pyautogui, PIL, tkinter" >nul 2>&1
+"%VENV_PY%" -c "import mediapipe, cv2, pyautogui, PIL, pyportui, webview" >nul 2>&1
 if errorlevel 1 (
     echo Installing required packages into the AirMouse environment...
     "%VENV_PY%" -m pip install --upgrade pip

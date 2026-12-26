@@ -1,9 +1,9 @@
-"""Hand-tracking engine used by the AirMouse Tkinter app.
+"""Hand-tracking engine used by the AirMouse desktop app.
 
 The engine owns the webcam, MediaPipe hand tracking and all mouse/keyboard
-output in a background thread.  The Tkinter UI only reads immutable-ish
-snapshots and updates the configuration, so the window always stays
-responsive.
+output in a background thread.  The HTML/CSS/JS interface only reads
+snapshots and sends configuration edits through a thin controller, so the
+window always stays responsive and no tracking logic lives in JavaScript.
 """
 
 from __future__ import annotations
@@ -70,7 +70,7 @@ GESTURE_INFO = {
     "fist": {
         "name": "Fist hold",
         "type": "Pose",
-        "description": "Curl all four fingers into a fist and hold briefly. Open your hand to reset.",
+        "description": "Curl all four fingers into a fist and hold briefly. The pointer pauses immediately while the action fires after the hold time. Open your hand to reset.",
     },
     "open_palm": {
         "name": "Open palm",
@@ -104,7 +104,6 @@ MOUSE_ACTIONS = [
     ("right_click", "Right click"),
     ("middle_click", "Middle click"),
     ("double_click", "Double click"),
-    ("drag", "Drag (hold left button)"),
     ("scroll", "Scroll (vertical hand movement)"),
 ]
 MOUSE_ACTION_LABELS = dict(MOUSE_ACTIONS)
@@ -405,8 +404,10 @@ def default_config() -> dict:
             "confirm_frames": 2,
             "pinch_start": 0.82,
             "pinch_release": 1.02,
+            "release_delay": 0.18,
             "scroll_deadzone": 0.006,
             "scroll_smoothing": 78.0,
+            "scroll_momentum": 55.0,
             "cursor_acceleration": 45.0,
             "camera_index": 0,
             "control_hand": "Left",
@@ -510,6 +511,11 @@ def sanitize_binding(gesture: str, raw) -> dict:
         return {"type": "none", "hold": hold}
     if kind == "mouse":
         action = raw.get("action")
+        if action == "drag":
+            # Older configs had a separate hold-left-button action.  Left click
+            # already holds the button while the pinch is active, so pinch can
+            # drag just as well; migrate transparently.
+            action = "left_click"
         if action not in MOUSE_ACTION_LABELS:
             return fallback
         return {"type": "mouse", "action": action, "hold": hold}
@@ -549,8 +555,10 @@ def sanitize_config(raw) -> dict:
         track["pinch_release"] = 1.40
     else:
         track["pinch_start"] = pinch_start
+    track["release_delay"] = round(clamp(_to_float(track_raw.get("release_delay"), track["release_delay"]), 0.0, 0.60), 2)
     track["scroll_deadzone"] = round(clamp(_to_float(track_raw.get("scroll_deadzone"), track["scroll_deadzone"]), 0.0, 0.03), 3)
     track["scroll_smoothing"] = round(clamp(_to_float(track_raw.get("scroll_smoothing"), track["scroll_smoothing"]), 0.0, 90.0), 1)
+    track["scroll_momentum"] = round(clamp(_to_float(track_raw.get("scroll_momentum"), track["scroll_momentum"]), 0.0, 100.0), 0)
     track["cursor_acceleration"] = round(clamp(_to_float(track_raw.get("cursor_acceleration"), track["cursor_acceleration"]), 0.0, 100.0), 1)
     track["camera_index"] = _to_int(clamp(_to_int(track_raw.get("camera_index"), track["camera_index"]), 0, 4), track["camera_index"])
     hand = str(track_raw.get("control_hand", track["control_hand"])).strip().capitalize()
@@ -681,6 +689,7 @@ class GestureTracker:
         self.active_pinch: str | None = None
         self.pinch_candidate: str | None = None
         self.pinch_frames = 0
+        self.pinch_release_since: float | None = None
         self.pose_candidate: str | None = None
         self.pose_since = 0.0
         self.pose_started = False
@@ -702,33 +711,56 @@ class GestureTracker:
 
         pose, palm, _ratios = classify_pose(points)
         ratios = pinch_ratios(points, palm)
-
-        requested_pinch = None
-        if pose is None:
-            for gesture in PINCH_GESTURES:
-                threshold = tracking["pinch_release"] if self.active_pinch == gesture else tracking["pinch_start"]
-                if ratios[gesture] < threshold:
-                    requested_pinch = gesture
-                    break
-
-        if requested_pinch == self.pinch_candidate:
-            self.pinch_frames += 1
-        else:
-            self.pinch_candidate = requested_pinch
-            self.pinch_frames = 1
+        release_delay = clamp(_to_float(tracking.get("release_delay"), 0.18), 0.0, 0.60)
         confirm_frames = max(1, int(tracking["confirm_frames"]))
-        confirmed = (
-            self.pinch_candidate
-            if self.pinch_candidate is not None and self.pinch_frames >= confirm_frames
-            else None
-        )
-        if confirmed != self.active_pinch:
-            if self.active_pinch:
-                events.append(("end", self.active_pinch))
-            if confirmed:
-                events.append(("start", confirmed))
-            self.active_pinch = confirmed
 
+        # --- Active pinch: locked to the same finger, with a release buffer --
+        # The active pinch is never swapped to another finger mid-gesture.  A
+        # brief loss of contact (or a one-frame pose misread) is tolerated so
+        # scroll/click don't flicker and the cursor doesn't unfreeze early.
+        if self.active_pinch is not None:
+            still_touching = (
+                pose is None
+                and ratios[self.active_pinch] < tracking["pinch_release"]
+            )
+            if still_touching:
+                self.pinch_release_since = None
+            else:
+                if self.pinch_release_since is None:
+                    self.pinch_release_since = now
+                if now - self.pinch_release_since >= release_delay:
+                    events.append(("end", self.active_pinch))
+                    self.active_pinch = None
+                    self.pinch_release_since = None
+                    self.pinch_candidate = None
+                    self.pinch_frames = 0
+
+        # --- Start / confirm a new pinch -------------------------------------
+        if self.active_pinch is None:
+            requested_pinch = None
+            if pose is None:
+                # Pick the fingertip that is actually closest to the thumb
+                # instead of a fixed finger order, so an accidental near-touch
+                # from another finger can't hijack the gesture.
+                closest = min(PINCH_GESTURES, key=lambda name: ratios[name])
+                if ratios[closest] < tracking["pinch_start"]:
+                    requested_pinch = closest
+
+            if requested_pinch == self.pinch_candidate:
+                self.pinch_frames += 1
+            else:
+                self.pinch_candidate = requested_pinch
+                self.pinch_frames = 1 if requested_pinch is not None else 0
+            if (
+                self.pinch_candidate is not None
+                and self.pinch_frames >= confirm_frames
+            ):
+                self.active_pinch = self.pinch_candidate
+                self.pinch_release_since = None
+                self.pinch_frames = 0
+                events.append(("start", self.active_pinch))
+
+        # --- Pose candidate (can be tracked while a pinch is still releasing) -
         if pose is not None:
             if pose != self.pose_candidate:
                 if self.pose_candidate and self.pose_started:
@@ -739,7 +771,11 @@ class GestureTracker:
             binding = bindings.get(pose) or {}
             hold = clamp(_to_float(binding.get("hold"), DEFAULT_HOLD.get(pose, 0.45)), 0.1, 3.0)
             elapsed = now - self.pose_since
-            if not self.pose_started and elapsed >= hold:
+            if (
+                not self.pose_started
+                and self.active_pinch is None
+                and elapsed >= hold
+            ):
                 self.pose_started = True
                 events.append(("start", pose))
         else:
@@ -749,6 +785,9 @@ class GestureTracker:
             self.pose_started = False
 
         info = self._display_info(bindings, confirm_frames, now)
+        info["pose_candidate"] = self.pose_candidate
+        info["pose_started"] = self.pose_started
+        info["pinch_releasing"] = self.pinch_release_since is not None
         return events, info
 
     def _display_info(self, bindings: dict, confirm_frames: int, now: float) -> dict:
@@ -862,6 +901,14 @@ def snap_to_control_center(x: int, y: int, now: float, cache: dict):
 CURSOR_OUTPUT_HZ = 144.0
 CURSOR_SPRING_OMEGA = 52.0  # rad/s, ~19 ms response time
 CURSOR_MAX_WRIST_SPEED = 2.5  # normalized wrist units / s, outlier clamp
+PINCH_CURSOR_DAMPING = 0.35  # cursor speed scale while a pinch is held (drag)
+
+SCROLL_OUTPUT_HZ = 144.0
+SCROLL_SPRING_OMEGA = 42.0  # rad/s, touch-like follow response
+SCROLL_UNITS_PER_NORMALIZED = 4200.0  # wheel units for a full-frame hand sweep
+SCROLL_MAX_VELOCITY = 6500.0  # wheel units / s
+SCROLL_MIN_FLING_VELOCITY = 70.0  # below this, release without inertia
+SCROLL_STOP_VELOCITY = 15.0  # inertia stops below this speed
 
 
 def cursor_filter_params(smoothing: float) -> tuple[float, float]:
@@ -1091,16 +1138,20 @@ class _CursorMotion:
                 px, py = tx, ty
                 vx = vy = 0.0
             ix, iy = int(round(px)), int(round(py))
-            if (ix, iy) != self._last_sent:
-                self._last_sent = (ix, iy)
-                self._move(ix, iy)
             with self._cond:
                 if self._generation != generation:
-                    # New target arrived mid-integration: keep the current
-                    # interpolated state and chase the new target right away.
+                    # New target/freeze arrived mid-integration: discard this
+                    # step without touching the pointer, then chase the new
+                    # target right away.
                     self._pos = [px, py]
                     self._vel = [vx, vy]
                     continue
+                if (ix, iy) != self._last_sent:
+                    # Move while holding the lock so freeze() can never return
+                    # a position that is about to be overwritten by a stale
+                    # move (important right before a click).
+                    self._last_sent = (ix, iy)
+                    self._move(ix, iy)
                 self._pos = [px, py]
                 self._vel = [vx, vy]
                 if rest:
@@ -1109,6 +1160,223 @@ class _CursorMotion:
                     continue
             # Use sleep() rather than Condition.wait(timeout): on Windows the
             # latter is limited by the coarse default timer resolution.
+            remaining = period - (time.perf_counter() - now)
+            if remaining > 0.0:
+                time.sleep(remaining)
+
+
+def _make_wheel_sender():
+    """Return a fast function that emits a signed vertical wheel delta."""
+    if os.name == "nt":
+        try:
+            user32 = ctypes.windll.user32
+            MOUSEEVENTF_WHEEL = 0x0800
+
+            def scroll_windows(delta: int) -> None:
+                try:
+                    user32.mouse_event(
+                        MOUSEEVENTF_WHEEL, 0, 0, ctypes.c_uint(delta & 0xFFFFFFFF), 0
+                    )
+                except Exception:
+                    pass
+
+            return scroll_windows
+        except Exception:
+            pass
+
+    def scroll_fallback(delta: int) -> None:
+        try:
+            pyautogui.scroll(int(delta))
+        except Exception:
+            pass
+
+    return scroll_fallback
+
+
+def scroll_friction_for_momentum(momentum: float) -> float | None:
+    """Map the 0-100 momentum setting to an exponential decay rate (1/s)."""
+    value = clamp(momentum, 0.0, 100.0)
+    if value <= 0.0:
+        return None
+    # 100% momentum lingers ~0.6 s; 20% stops almost immediately.
+    return 8.0 * (0.20 ** (value / 100.0))
+
+
+class _ScrollMotion:
+    """High-rate, touchscreen-like wheel output.
+
+    While the ring pinch is held, hand movement becomes a continuously
+    interpolated scroll target (so low camera FPS still feels smooth).  When
+    the fingers separate, the current hand velocity is carried into a decaying
+    fling, like lifting a finger from a touchscreen.
+    """
+
+    def __init__(self, send_fn) -> None:
+        self._send = send_fn
+        self._cond = threading.Condition()
+        self._mode = "idle"  # idle | drag | inertia
+        self._pos = 0.0
+        self._vel = 0.0
+        self._target_pos = 0.0
+        self._target_vel = 0.0
+        self._friction = 3.5
+        self._emitted = 0.0  # integer wheel units already sent
+        self._generation = 0
+        self._stop = False
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        with self._cond:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop = False
+            self._thread = threading.Thread(
+                target=self._loop, name="AirMouseScroll", daemon=True
+            )
+            self._thread.start()
+
+    def shutdown(self, timeout: float = 1.0) -> None:
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=timeout)
+
+    def reset(self) -> None:
+        with self._cond:
+            self._mode = "idle"
+            self._pos = 0.0
+            self._vel = 0.0
+            self._target_pos = 0.0
+            self._target_vel = 0.0
+            self._emitted = 0.0
+            self._generation += 1
+            self._cond.notify_all()
+
+    def begin_scroll(self) -> None:
+        """Start a fresh scroll gesture (touch down)."""
+        with self._cond:
+            self._mode = "drag"
+            self._pos = 0.0
+            self._vel = 0.0
+            self._target_pos = 0.0
+            self._target_vel = 0.0
+            self._emitted = 0.0
+            self._generation += 1
+            self._cond.notify_all()
+
+    def set_target(self, pos: float, vel: float) -> None:
+        with self._cond:
+            self._mode = "drag"
+            self._target_pos = float(pos)
+            self._target_vel = clamp(float(vel), -SCROLL_MAX_VELOCITY, SCROLL_MAX_VELOCITY)
+            self._generation += 1
+            self._cond.notify_all()
+
+    def finish(self, vel: float, friction: float | None) -> None:
+        """End the drag: either fling with inertia or just settle in place."""
+        with self._cond:
+            velocity = clamp(float(vel), -SCROLL_MAX_VELOCITY, SCROLL_MAX_VELOCITY)
+            if friction is not None and abs(velocity) >= SCROLL_MIN_FLING_VELOCITY:
+                self._mode = "inertia"
+                self._vel = velocity
+                self._target_pos = self._pos
+                self._target_vel = 0.0
+                self._friction = max(0.15, float(friction))
+            else:
+                self._mode = "drag"
+                self._target_vel = 0.0
+                self._vel = 0.0
+            self._generation += 1
+            self._cond.notify_all()
+
+    def catch_fling(self) -> float:
+        """Stop inertia immediately and return the current wheel position."""
+        with self._cond:
+            self._mode = "drag"
+            self._vel = 0.0
+            self._target_pos = self._pos
+            self._target_vel = 0.0
+            self._generation += 1
+            self._cond.notify_all()
+            return self._pos
+
+    def _loop(self) -> None:
+        period = 1.0 / SCROLL_OUTPUT_HZ
+        omega = SCROLL_SPRING_OMEGA
+        last = None
+        while True:
+            with self._cond:
+                while not self._stop and self._mode == "idle":
+                    self._cond.wait()
+                if self._stop:
+                    return
+                if last is None:
+                    last = time.perf_counter()
+                mode = self._mode
+                generation = self._generation
+                pos = self._pos
+                vel = self._vel
+                target_pos = self._target_pos
+                target_vel = self._target_vel
+                friction = self._friction
+                emitted = self._emitted
+            now = time.perf_counter()
+            dt = now - last
+            if dt <= 0.0:
+                dt = period
+            dt = min(dt, 0.03)
+            last = now
+            resting = False
+            if mode == "drag":
+                steps = max(1, int(math.ceil(dt / 0.004)))
+                h = dt / steps
+                w2 = omega * omega
+                w2d = 2.0 * omega
+                for _ in range(steps):
+                    ax = w2 * (target_pos - pos) + w2d * (target_vel - vel)
+                    vel += ax * h
+                    pos += vel * h
+                if (
+                    abs(target_pos - pos) < 0.25
+                    and abs(target_vel) < 0.5
+                    and abs(vel) < 2.0
+                ):
+                    pos = target_pos
+                    vel = 0.0
+                    resting = True
+            else:  # inertia
+                if friction > 1e-4:
+                    decay = math.exp(-friction * dt)
+                    new_vel = vel * decay
+                    pos += (vel - new_vel) / friction
+                    vel = new_vel
+                else:
+                    pos += vel * dt
+                if abs(vel) < SCROLL_STOP_VELOCITY:
+                    vel = 0.0
+                    resting = True
+            diff = pos - emitted
+            send = int(diff)
+            if send:
+                emitted += send
+            with self._cond:
+                if self._generation != generation:
+                    # New target/finish arrived mid-integration; drop this step
+                    # and chase the fresh state immediately.
+                    continue
+                self._pos = pos
+                self._vel = vel
+                self._emitted = emitted
+                if send:
+                    self._send(send)
+                if resting:
+                    self._mode = "idle"
+                    self._vel = 0.0
+                    last = None
+            if resting:
+                continue
             remaining = period - (time.perf_counter() - now)
             if remaining > 0.0:
                 time.sleep(remaining)
@@ -1350,14 +1618,19 @@ class AirMouseEngine:
         self._screen_h = 1080
         self._held_buttons: dict[str, str] = {}
         self._scrolling: set[str] = set()
-        self._scroll_cursor = None
-        self._scroll_y = None
-        self._scroll_velocity = 0.0
+        self._scroll_raw_y: float | None = None
+        self._scroll_last_time: float | None = None
+        self._scroll_residual = 0.0
+        self._scroll_smooth = 0.0
+        self._scroll_target_pos = 0.0
+        self._scroll_velocity_units = 0.0
+        self._scroll_release_vel = 0.0
         self._actions_count = 0
         self._started_at = None
         self._dictation_active = False
         self._button_cache = _new_snap_cache()
         self._motion = _CursorMotion(_make_cursor_mover())
+        self._scroll = _ScrollMotion(_make_wheel_sender())
 
     # -- public API ---------------------------------------------------------
 
@@ -1365,6 +1638,7 @@ class AirMouseEngine:
         if not self._started:
             self._started = True
             self._motion.start()
+            self._scroll.start()
             self._thread.start()
 
     def shutdown(self, timeout: float = 2.5) -> None:
@@ -1373,6 +1647,7 @@ class AirMouseEngine:
         if self._started and self._thread.is_alive():
             self._thread.join(timeout=timeout)
         self._motion.shutdown()
+        self._scroll.shutdown()
 
     def request_start(self) -> None:
         with self._lock:
@@ -1405,7 +1680,10 @@ class AirMouseEngine:
             new_tracking = new_cfg["tracking"]
             camera_changed = old_tracking["camera_index"] != new_tracking["camera_index"]
             hands_changed = old_tracking["detection_confidence"] != new_tracking["detection_confidence"]
-            tuning_keys = ("confirm_frames", "pinch_start", "pinch_release", "scroll_deadzone", "scroll_smoothing")
+            tuning_keys = (
+                "confirm_frames", "pinch_start", "pinch_release", "release_delay",
+                "scroll_deadzone", "scroll_smoothing", "scroll_momentum",
+            )
             tracker_changed = (
                 old_cfg["bindings"] != new_cfg["bindings"]
                 or any(old_tracking[key] != new_tracking[key] for key in tuning_keys)
@@ -1470,6 +1748,15 @@ class AirMouseEngine:
         except Exception:
             return None
 
+    def _reset_scroll_tracking(self) -> None:
+        self._scroll_raw_y = None
+        self._scroll_last_time = None
+        self._scroll_residual = 0.0
+        self._scroll_smooth = 0.0
+        self._scroll_target_pos = 0.0
+        self._scroll_velocity_units = 0.0
+        self._scroll_release_vel = 0.0
+
     def _release_holds(self) -> None:
         if self._held_buttons:
             for button in set(self._held_buttons.values()):
@@ -1479,9 +1766,8 @@ class AirMouseEngine:
                     pass
         self._held_buttons.clear()
         self._scrolling.clear()
-        self._scroll_cursor = None
-        self._scroll_y = None
-        self._scroll_velocity = 0.0
+        self._reset_scroll_tracking()
+        self._scroll.reset()
 
     def _reset_cursor_state(self) -> None:
         self._cursor_ready = False
@@ -1579,6 +1865,13 @@ class AirMouseEngine:
                 return
         _ = steps
 
+    def _freeze_cursor_now(self) -> None:
+        """Stop the output thread at its current displayed position and hold it."""
+        if self._cursor_ready:
+            fx, fy = self._motion.freeze()
+            self._cursor_x, self._cursor_y = fx, fy
+        self._cursor_paused = True
+
     def _handle_event(self, kind: str, gesture: str, cfg: dict) -> None:
         binding = cfg["bindings"].get(gesture)
         if not binding or binding.get("type") == "none":
@@ -1588,10 +1881,17 @@ class AirMouseEngine:
         if action_type == "mouse":
             action = binding.get("action")
             if kind == "start":
-                if action in ("left_click", "drag"):
+                # Never let the high-rate cursor thread drift between choosing
+                # the click location and pressing the button.
+                self._freeze_cursor_now()
+                if action in ("left_click", "right_click", "middle_click", "double_click"):
+                    # Touching down on a control stops any ongoing fling, just
+                    # like putting a finger back on a touchscreen.
+                    self._scroll.catch_fling()
+                if action == "left_click":
                     self._held_buttons[gesture] = "left"
                     pyautogui.mouseDown(button="left")
-                    self._record_action("Drag" if action == "drag" else "Left click")
+                    self._record_action("Left click")
                 elif action == "right_click":
                     self._held_buttons[gesture] = "right"
                     pyautogui.mouseDown(button="right")
@@ -1604,9 +1904,10 @@ class AirMouseEngine:
                     pyautogui.doubleClick(button="left", interval=0.08)
                     self._record_action("Double click")
                 elif action == "scroll":
+                    if not self._scrolling:
+                        self._reset_scroll_tracking()
+                        self._scroll.begin_scroll()
                     self._scrolling.add(gesture)
-                    self._scroll_y = None
-                    self._scroll_velocity = 0.0
                     self._record_action("Scroll")
             elif kind == "end":
                 button = self._held_buttons.pop(gesture, None)
@@ -1618,9 +1919,12 @@ class AirMouseEngine:
                 if gesture in self._scrolling:
                     self._scrolling.discard(gesture)
                     if not self._scrolling:
-                        self._scroll_y = None
-                        self._scroll_velocity = 0.0
-                        self._scroll_cursor = None
+                        # Release with a touch-like fling: the current hand
+                        # speed carries into a friction-decayed wheel glide.
+                        friction = scroll_friction_for_momentum(
+                            cfg["tracking"].get("scroll_momentum", 55.0)
+                        )
+                        self._scroll.finish(self._scroll_release_vel, friction)
 
         elif action_type == "hotkey" and kind == "start":
             keys = binding.get("keys", [])
@@ -1656,24 +1960,41 @@ class AirMouseEngine:
         self._cursor_vx = 0.0
         self._cursor_vy = 0.0
 
-    def _update_cursor(self, points, now: float, cfg: dict):
+    def _cursor_control_for(self, info: dict, cfg: dict) -> tuple[bool, float]:
+        """Return (freeze_cursor, move_scale) for the current gesture state.
+
+        - Scrolling, fist holds, bound poses, and pinch confirmation freeze the
+          pointer so the target cannot drift before an action fires.
+        - A confirmed pinch keeps the button held; movement is damped so drag
+          works without the pointer leaping away from the target.
+        - Unbound relaxation poses such as an open palm never block the pointer.
+        """
+        pose = info.get("pose_candidate")
+        pose_bound = bool(pose) and (cfg["bindings"].get(pose) or {}).get("type", "none") != "none"
+        pose_holds_cursor = bool(pose) and (pose == "fist" or pose_bound)
+        if self._scrolling or pose_holds_cursor or info.get("pinch_releasing"):
+            return True, 1.0
+        gesture = info.get("gesture")
+        state = info.get("state")
+        if gesture in PINCH_GESTURES:
+            if state == "confirming":
+                return True, 1.0
+            if state == "active":
+                return False, PINCH_CURSOR_DAMPING
+        return False, 1.0
+
+    def _update_cursor(self, points, now: float, cfg: dict, freeze: bool = False, move_scale: float = 1.0):
         sens = cfg["sensitivity"]
         tracking = cfg["tracking"]
         wrist = (points[0].x, points[0].y)
 
-        if self._scrolling:
-            # Keep the cursor frozen while a scroll gesture is active.
-            if self._scroll_cursor is None:
-                if self._cursor_ready:
-                    self._scroll_cursor = self._motion.freeze()
-                else:
-                    self._scroll_cursor = (self._cursor_x, self._cursor_y)
-                self._cursor_x, self._cursor_y = self._scroll_cursor
-            else:
-                self._cursor_x, self._cursor_y = self._scroll_cursor
-            self._cursor_paused = True
-            return None
-        self._scroll_cursor = None
+        if freeze:
+            # Hold the pointer exactly where it was when the gesture began.
+            if not self._cursor_ready:
+                self._cursor_paused = True
+                return None
+            self._freeze_cursor_now()
+            return (int(round(self._cursor_x)), int(round(self._cursor_y)))
 
         if not self._cursor_ready:
             try:
@@ -1776,6 +2097,8 @@ class AirMouseEngine:
         gain_alpha = 1.0 - math.exp(-dt / 0.07)
         self._cursor_gain += (target_gain - self._cursor_gain) * gain_alpha
         gain = self._cursor_gain
+        dx *= move_scale
+        dy *= move_scale
 
         old_x, old_y = self._cursor_x, self._cursor_y
         self._cursor_x = clamp(
@@ -1800,30 +2123,73 @@ class AirMouseEngine:
             except Exception:
                 center = None
             if center:
-                self._motion.set_target(float(center[0]), float(center[1]), 0.0, 0.0)
+                self._cursor_x = float(center[0])
+                self._cursor_y = float(center[1])
+                self._motion.set_target(self._cursor_x, self._cursor_y, 0.0, 0.0)
                 return center
         self._motion.set_target(self._cursor_x, self._cursor_y, self._cursor_vx, self._cursor_vy)
         return (int(round(self._cursor_x)), int(round(self._cursor_y)))
 
-    def _update_scroll(self, points, now: float, cfg: dict) -> None:
+    def _update_scroll(self, points, now: float, cfg: dict, paused: bool = False) -> None:
         if not self._scrolling:
             return
         tracking = cfg["tracking"]
-        raw_y = points[9].y
-        if self._scroll_y is not None:
-            delta = raw_y - self._scroll_y
-            deadzone = tracking["scroll_deadzone"]
-            if abs(delta) > deadzone:
-                scroll_filter = max(0.05, 1.0 - tracking["scroll_smoothing"] / 100.0)
-                self._scroll_velocity += (delta - self._scroll_velocity) * scroll_filter
-                amount = int(self._scroll_velocity * 4200 * cfg["sensitivity"]["scroll_speed"])
-                if amount:
-                    try:
-                        pyautogui.scroll(amount)
-                        self._record_action("Scroll up" if amount > 0 else "Scroll down", count=False)
-                    except Exception:
-                        pass
-        self._scroll_y = raw_y
+        raw_y = float(points[9].y)
+        scale = SCROLL_UNITS_PER_NORMALIZED * cfg["sensitivity"]["scroll_speed"]
+
+        if paused:
+            # Finger is lifting (or a release-buffer gap is in progress):
+            # hold the scroll position and drop touch velocity, but keep the
+            # last release velocity around so lifting still flings naturally.
+            if self._scroll_raw_y is not None or self._scroll_last_time is not None:
+                self._scroll_raw_y = None
+                self._scroll_last_time = None
+                self._scroll_residual = 0.0
+                self._scroll_smooth = 0.0
+                self._scroll_velocity_units = 0.0
+                self._scroll.set_target(self._scroll_target_pos, 0.0)
+            return
+
+        if self._scroll_raw_y is None or self._scroll_last_time is None:
+            self._scroll_raw_y = raw_y
+            self._scroll_last_time = now
+            self._scroll_residual = 0.0
+            self._scroll_smooth = 0.0
+            self._scroll_velocity_units = 0.0
+            self._scroll.set_target(self._scroll_target_pos, 0.0)
+            return
+        dt = clamp(now - self._scroll_last_time, 0.001, 0.25)
+        self._scroll_last_time = now
+        frame_delta = raw_y - self._scroll_raw_y
+        self._scroll_raw_y = raw_y
+
+        # Ignore hand tremor with a deadzone, but accumulate sub-threshold
+        # motion so deliberately slow, precise scrolling still works.
+        deadzone = tracking["scroll_deadzone"]
+        self._scroll_residual += frame_delta
+        step = 0.0
+        if abs(self._scroll_residual) >= max(deadzone, 1e-6):
+            step = self._scroll_residual
+            self._scroll_residual = 0.0
+
+        # Low-pass the per-frame displacement: this is the touch "drag"
+        # response, while _ScrollMotion's spring makes output continuous.
+        alpha = clamp(1.0 - tracking["scroll_smoothing"] / 100.0, 0.08, 1.0)
+        self._scroll_smooth += (step - self._scroll_smooth) * alpha
+        self._scroll_target_pos += self._scroll_smooth * scale
+
+        instant_vel = (self._scroll_smooth / dt) * scale
+        vel_alpha = 1.0 - math.exp(-dt / 0.05)
+        self._scroll_velocity_units += (
+            instant_vel - self._scroll_velocity_units
+        ) * vel_alpha
+        vel = clamp(
+            self._scroll_velocity_units,
+            -SCROLL_MAX_VELOCITY,
+            SCROLL_MAX_VELOCITY,
+        )
+        self._scroll_release_vel = vel
+        self._scroll.set_target(self._scroll_target_pos, vel)
 
     # -- main worker loop ---------------------------------------------------
 
@@ -2050,8 +2416,15 @@ class AirMouseEngine:
                         for kind, gesture_id in events:
                             self._handle_event(kind, gesture_id, cfg)
 
-                        self._update_cursor(control_points, now, cfg)
-                        self._update_scroll(control_points, now, cfg)
+                        freeze_cursor, move_scale = self._cursor_control_for(info, cfg)
+                        self._update_cursor(
+                            control_points, now, cfg,
+                            freeze=freeze_cursor, move_scale=move_scale,
+                        )
+                        self._update_scroll(
+                            control_points, now, cfg,
+                            paused=bool(info.get("pinch_releasing")),
+                        )
                 else:
                     self._tracker.reset()
                     self._reset_cursor_state()

@@ -1,0 +1,323 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AirMouse</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="app" id="app">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M8 13V5.5a1.5 1.5 0 0 1 3 0V12"></path>
+            <path d="M11 11.5v-1a1.5 1.5 0 0 1 3 0V12"></path>
+            <path d="M14 11.5a1.5 1.5 0 0 1 3 0V13"></path>
+            <path d="M17 12.5a1.5 1.5 0 0 1 3 0v3.2a5.8 5.8 0 0 1-5.8 5.8h-1.4a5.8 5.8 0 0 1-4.9-2.7L5 14.8a1.6 1.6 0 0 1 .4-2.2 1.6 1.6 0 0 1 2.2.4L8 14"></path>
+          </svg>
+        </div>
+        <div class="brand-copy">
+          <div class="brand-name">AirMouse</div>
+          <div class="brand-sub">Gesture control</div>
+        </div>
+      </div>
+
+      <nav class="nav" aria-label="Main sections">
+        <button class="nav-item is-active" type="button" data-view="control">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="3" y="4" width="18" height="13" rx="3"></rect>
+            <path d="M8 21h8M12 17v4"></path>
+            <circle cx="12" cy="10.5" r="2.2"></circle>
+          </svg>
+          <span>Control</span>
+        </button>
+        <button class="nav-item" type="button" data-view="gestures">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M4 7h10M18 7h2M4 12h2M10 12h10M4 17h8M16 17h4"></path>
+            <circle cx="16" cy="7" r="2"></circle>
+            <circle cx="8" cy="12" r="2"></circle>
+            <circle cx="14" cy="17" r="2"></circle>
+          </svg>
+          <span>Gesture settings</span>
+        </button>
+        <button class="nav-item" type="button" data-view="preferences">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"></path>
+          </svg>
+          <span>Preferences</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="engine-status">
+          <span class="engine-dot" id="sidebarDot" data-state="starting"></span>
+          <div class="engine-copy">
+            <div class="engine-title" id="sidebarState">Starting…</div>
+            <div class="engine-sub" id="sidebarSub">Camera initializing</div>
+          </div>
+        </div>
+        <div class="sidebar-note">Runs locally · no cloud</div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="viewTitle">Control</h1>
+          <p id="viewSubtitle">Live camera, pointer tuning and gesture feedback.</p>
+        </div>
+        <div class="topbar-actions">
+          <span class="status-pill" id="statusPill" data-state="starting">
+            <span class="status-dot"></span>
+            <span id="statusText">Starting…</span>
+          </span>
+          <button class="btn btn-primary btn-lg" id="startButton" type="button" disabled>Starting…</button>
+        </div>
+      </header>
+
+      <div class="content">
+        <!-- ============================= CONTROL ============================= -->
+        <section class="view is-active" id="view-control" data-view-panel="control">
+          <div class="control-grid">
+            <div class="control-main">
+              <section class="block preview-block">
+                <div class="block-head">
+                  <div>
+                    <h2>Camera preview</h2>
+                    <p class="block-sub" id="previewInfo">Opening camera…</p>
+                  </div>
+                  <span class="badge" id="previewBadge" data-state="starting">Starting</span>
+                </div>
+                <div class="preview-stage" id="previewStage">
+                  <img id="previewImage" alt="Live camera preview" draggable="false">
+                  <canvas id="previewCanvas" width="512" height="288" aria-hidden="true"></canvas>
+                  <div class="preview-placeholder" id="previewPlaceholder">
+                    <div class="spinner" id="previewSpinner" aria-hidden="true"></div>
+                    <p id="previewPlaceholderText">Starting camera…</p>
+                    <p class="preview-hint" id="previewPlaceholderHint">Allow camera access if Windows asks.</p>
+                  </div>
+                </div>
+              </section>
+
+              <div class="hint-line">
+                <span class="hint-icon" aria-hidden="true">i</span>
+                <p id="startHint">Opening the camera and hand tracking. This can take a few seconds.</p>
+              </div>
+
+              <section class="block metrics-block">
+                <div class="metrics-grid">
+                  <div class="metric">
+                    <div class="metric-label">Current gesture</div>
+                    <div class="metric-value" id="currentGesture">—</div>
+                    <div class="metric-sub" id="currentGestureSub">Tracking is off</div>
+                    <div class="progress-track" aria-hidden="true">
+                      <div class="progress-bar" id="gestureProgress"></div>
+                    </div>
+                  </div>
+                  <div class="metric">
+                    <div class="metric-label">Last action</div>
+                    <div class="metric-value" id="lastAction">—</div>
+                    <div class="metric-sub" id="lastActionSub">—</div>
+                  </div>
+                  <div class="metric">
+                    <div class="metric-label">Session</div>
+                    <div class="metric-value" id="sessionTime">00:00</div>
+                    <div class="metric-sub" id="sessionSub">Not tracking</div>
+                  </div>
+                </div>
+              </section>
+
+              <section class="block log-block">
+                <div class="block-head">
+                  <h2>Recent actions</h2>
+                  <span class="chip" id="actionCountChip">0 actions</span>
+                </div>
+                <ul class="action-log" id="actionLog">
+                  <li class="empty-row">Actions will appear here while tracking.</li>
+                </ul>
+              </section>
+            </div>
+
+            <div class="control-side">
+              <section class="block">
+                <div class="block-head">
+                  <div>
+                    <h2>Sensitivity</h2>
+                    <p class="block-sub">Applies immediately while tracking.</p>
+                  </div>
+                </div>
+                <div class="slider-list" id="sensitivityList"></div>
+                <div class="block-actions">
+                  <button class="btn btn-secondary btn-sm" id="resetSensitivityButton" type="button">Reset to defaults</button>
+                </div>
+              </section>
+
+              <section class="block">
+                <div class="block-head">
+                  <div>
+                    <h2>Active bindings</h2>
+                    <p class="block-sub">Saved gesture mappings.</p>
+                  </div>
+                  <button class="btn btn-secondary btn-sm" id="editBindingsButton" type="button">Edit</button>
+                </div>
+                <div class="binding-guide" id="guideList"></div>
+              </section>
+            </div>
+          </div>
+        </section>
+
+        <!-- ============================= GESTURES ============================ -->
+        <section class="view" id="view-gestures" data-view-panel="gestures">
+          <div class="view-toolbar">
+            <p class="toolbar-note">Select a gesture, bind it to a mouse action, keyboard shortcut or macro, then save.</p>
+            <button class="btn btn-secondary btn-sm" id="restoreDefaultsButton" type="button">Restore defaults</button>
+          </div>
+
+          <div class="gesture-grid">
+            <section class="block gesture-list-block">
+              <div class="block-head">
+                <h2>Gestures</h2>
+              </div>
+              <div class="gesture-list" id="gestureList" role="listbox" aria-label="Available gestures"></div>
+              <p class="footnote">Unsaved edits are marked in the list and editor.</p>
+            </section>
+
+            <section class="block editor-block" id="editorPanel">
+              <div id="editorContent">
+                <div class="loading-block">Loading gesture…</div>
+              </div>
+            </section>
+
+            <section class="block tuning-block">
+              <div class="block-head">
+                <div>
+                  <h2>Gesture tuning</h2>
+                  <p class="block-sub">Recognition thresholds. Apply immediately.</p>
+                </div>
+              </div>
+              <div class="tuning-list" id="tuningList"></div>
+              <div class="block-actions">
+                <button class="btn btn-secondary btn-sm" id="resetTuningButton" type="button">Reset to defaults</button>
+              </div>
+              <p class="footnote">Tip: raise confirmation frames if gestures fire by accident; lower it for snappier clicks.</p>
+            </section>
+          </div>
+        </section>
+
+        <!-- =========================== PREFERENCES =========================== -->
+        <section class="view" id="view-preferences" data-view-panel="preferences">
+          <div class="prefs-grid">
+            <section class="block">
+              <div class="block-head">
+                <div>
+                  <h2>Camera &amp; hand</h2>
+                  <p class="block-sub">Choose which camera and hand drive the pointer.</p>
+                </div>
+              </div>
+              <div class="form-grid">
+                <label class="field">
+                  <span>Camera</span>
+                  <select id="prefCamera"></select>
+                </label>
+                <label class="field">
+                  <span>Control hand</span>
+                  <select id="prefHand">
+                    <option value="Left">Left</option>
+                    <option value="Right">Right</option>
+                  </select>
+                </label>
+              </div>
+              <p class="footnote">Use the hand you raise to control the pointer. The other hand is ignored.</p>
+            </section>
+
+            <section class="block">
+              <div class="block-head">
+                <div>
+                  <h2>Tracking &amp; pointer</h2>
+                  <p class="block-sub">Changes apply and save immediately.</p>
+                </div>
+              </div>
+              <div class="form-stack">
+                <label class="range-field">
+                  <div class="range-head">
+                    <span>Detection confidence</span>
+                    <output id="prefConfidenceValue">0.90</output>
+                  </div>
+                  <input id="prefConfidence" type="range" min="0.50" max="0.98" step="0.01" value="0.90">
+                  <p class="helper">Higher values reject false detections but may miss a fast-moving hand.</p>
+                </label>
+
+                <label class="check-row">
+                  <input id="prefSnap" type="checkbox">
+                  <span>
+                    <strong>Snap pointer to accessible buttons and controls</strong>
+                    <small>Uses Windows UI Automation to gently center compact controls.</small>
+                  </span>
+                </label>
+
+                <label class="check-row">
+                  <input id="prefSkeleton" type="checkbox">
+                  <span>
+                    <strong>Show hand skeleton in the camera preview</strong>
+                    <small>Draw tracked landmarks on the camera image.</small>
+                  </span>
+                </label>
+
+                <label class="check-row">
+                  <input id="prefAutoStart" type="checkbox">
+                  <span>
+                    <strong>Start tracking automatically when AirMouse opens</strong>
+                    <small>Takes effect on the next launch.</small>
+                  </span>
+                </label>
+              </div>
+              <div class="save-status" id="prefSaveStatus">Changes apply immediately.</div>
+            </section>
+
+            <section class="block about-block">
+              <div class="block-head">
+                <div>
+                  <h2>About</h2>
+                </div>
+              </div>
+              <div class="about-grid">
+                <div class="about-row">
+                  <span class="about-label">Hand tracking</span>
+                  <span class="about-value" id="aboutEngine">—</span>
+                </div>
+                <div class="about-row">
+                  <span class="about-label">Active API</span>
+                  <span class="about-value" id="aboutApi">—</span>
+                </div>
+                <div class="about-row">
+                  <span class="about-label">Config file</span>
+                  <span class="about-value about-path" id="configPath">—</span>
+                </div>
+              </div>
+              <p class="footnote">AirMouse uses the MediaPipe Tasks API on MediaPipe 1.x and falls back automatically on MediaPipe 0.10.x. Pointer, scrolling and gesture recognition stay in the Python engine; the interface only displays state and edits settings.</p>
+            </section>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div class="modal-backdrop" id="confirmModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmMessage">
+      <div class="modal-icon" aria-hidden="true">!</div>
+      <h3 id="confirmTitle">Discard unsaved changes?</h3>
+      <p id="confirmMessage"></p>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" id="confirmCancel" type="button">Cancel</button>
+        <button class="btn btn-danger" id="confirmOk" type="button">Discard</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack" aria-live="polite"></div>
+</body>
+</html>

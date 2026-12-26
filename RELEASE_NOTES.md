@@ -1,3 +1,43 @@
+# AirMouse v1.2.0 — Stable Clicking, Scrolling & New Interface
+
+![AirMouse desktop app](docs/airmouse-screenshot.png)
+
+## Highlights
+
+- **Clicks land where you aimed** — the pointer freezes while a pinch is being
+  confirmed, and movement is damped while a pinch is held (so left-click pinch
+  can still drag). The cursor output thread is now synchronized with button
+  presses so a stale pointer move can never land after a click starts.
+- **Release buffer for pinches/scroll** — pinches stay active through brief
+  fingertip dropouts (configurable in **Gesture Tuning → Release buffer**,
+  default 0.18 s). Scrolling no longer drops out and unfreezes the cursor on a
+  momentary ring-finger separation.
+- **Locked pinch identity** — an active pinch can't switch to a different finger
+  mid-gesture, and the closest fingertip to the thumb wins when starting a new
+  pinch.
+- **Pose/fist cursor pause** — as soon as a pose like a closed fist is
+  recognized, the pointer stops moving; the mapped action (e.g. `Win+H`
+  dictation) still fires after the configured hold time. Releasing the pose
+  re-anchors the wrist without a jump.
+- **Simpler mouse actions** — removed the separate **Drag (hold left button)**
+  action. Left click already holds the button while pinching, so pinch-and-move
+  drags. Old configs with `drag` are migrated automatically to `left_click`.
+- **Touchscreen-style scrolling** — scroll gestures now drag a smoothed scroll
+  position (tremor deadzone, low-pass smoothing and a 144 Hz spring output)
+  instead of stepping once per camera frame. Releasing a scroll pinch flings it
+  with friction controlled by the new **Scroll momentum** slider; starting any
+  mouse click catches the fling immediately, just like touching a scrolling
+  screen.
+- **New HTML/CSS/JS interface** — replaced the Tkinter window with a
+  pyportui/pywebview host serving separate `ui/index.html`, `ui/styles.css` and
+  `ui/app.js` files. The flat, restrained desktop layout uses neutral dark
+  surfaces with a single muted blue accent: sidebar navigation, live camera
+  preview, metrics strip, recent action log, sensitivity sliders, a binding
+  editor with confirm dialogs/toasts, Gesture Settings for bindings and
+  tuning, and a dedicated Preferences page. All gesture tracking, macros,
+  hotkey parsing and config validation remain in Python; JavaScript only
+  renders the GUI.
+
 # AirMouse v1.1.0 — Smooth Low-FPS Cursor Tracking
 
 ## Highlights
@@ -8,8 +48,6 @@
 - **Improved deadzone handling** — replaced per-frame delta zeroing (which silently dropped slow movement) with sleep/wake hysteresis. Tiny jitter while resting leaves the cursor still, while deliberate slow movement is tracked accurately.
 - **More robust against landmark imperfections** — short mis-detection bursts (1–2 frames) are ignored, and persistent jumps are limited to a physically reachable wrist speed.
 - **Cleaner scroll freeze/resume** — the cursor stays frozen while scrolling and the wrist is re-anchored on resume so hand movement during scrolling doesn't cause a jump afterward.
-
-![AirMouse desktop app](docs/airmouse-screenshot.png)
 
 ## Behaviour Notes
 

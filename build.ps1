@@ -16,6 +16,7 @@ $buildDir = Join-Path $projectRoot 'build'
 $distDir = Join-Path $projectRoot 'dist'
 $exePath = Join-Path $distDir 'AirMouse.exe'
 $appPath = Join-Path $projectRoot 'airmouse_app.py'
+$uiDir = Join-Path $projectRoot 'ui'
 
 Write-Host ''
 Write-Host '=== AirMouse build ===' -ForegroundColor Cyan
@@ -34,7 +35,7 @@ if (-not (Test-Path $venvPython)) {
 }
 
 # --- 2. App + build dependencies ---------------------------------------
-& $venvPython -c "import mediapipe, cv2, pyautogui, PIL, tkinter, PyInstaller" 2>$null | Out-Null
+& $venvPython -c "import mediapipe, cv2, pyautogui, PIL, pyportui, webview, PyInstaller" 2>$null | Out-Null
 if ($LASTEXITCODE -ne 0) {
     Write-Host 'Installing app and build dependencies...'
     & $venvPython -m pip install --disable-pip-version-check `
@@ -43,6 +44,9 @@ if ($LASTEXITCODE -ne 0) {
     if ($LASTEXITCODE -ne 0) {
         throw 'Package installation failed.'
     }
+}
+if (-not (Test-Path (Join-Path $uiDir 'index.html'))) {
+    throw "Missing UI assets in $uiDir."
 }
 
 # --- 3. MediaPipe hand model -------------------------------------------
@@ -77,9 +81,17 @@ $pyInstallerArgs = @(
     '--distpath', $distDir,
     '--paths', $projectRoot,
     '--add-data', "$modelPath;models",
+    '--add-data', "$uiDir;ui",
     '--collect-all', 'mediapipe',
     '--collect-all', 'pywinauto',
     '--collect-all', 'comtypes',
+    '--collect-all', 'pyportui',
+    '--hidden-import', 'webview.platforms.winforms',
+    '--hidden-import', 'webview.platforms.edgechromium',
+    '--hidden-import', 'webview.platforms.mshtml',
+    '--hidden-import', 'webview.platforms.win32',
+    '--hidden-import', 'pythonnet',
+    '--hidden-import', 'clr_loader',
     $appPath
 )
 & $venvPython @pyInstallerArgs
